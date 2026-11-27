@@ -1,0 +1,50 @@
+# 每 30 分钟把官网最新安装包同步到本仓库 Release（标签 v版本号）。
+# 只从官网下载，并核对官网公布的 SHA-256，不一致就不发布。
+name: sync
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: write
+concurrency:
+  group: sync
+  cancel-in-progress: false
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      SITE: https://192.144.177.213
+    steps:
+      - name: 同步官网最新安装包
+        shell: bash
+        run: |
+          set -euo pipefail
+          info=$(curl -fsS --retry 5 --retry-delay 10 "$SITE/public/info")
+          for pl in windows mac; do
+            ver=$(jq -r ".latest.$pl.version // empty" <<<"$info")
+            file=$(jq -r ".latest.$pl.file // empty" <<<"$info")
+            sha=$(jq -r ".latest.$pl.sha256 // empty" <<<"$info")
+            notes=$(jq -r ".latest.$pl.notes // empty" <<<"$info")
+            if [ -z "$ver" ] || [ -z "$file" ] || [ -z "$sha" ]; then echo "$pl：官网暂无版本"; continue; fi
+            case "$file" in */*|*..*) echo "文件名异常：$file"; exit 1;; esac
+            tag="v$ver"
+            if gh release view "$tag" --json assets -q '.assets[].name' 2>/dev/null | grep -Fxq "$file"; then
+              echo "$pl $ver 已同步"; continue
+            fi
+            echo "下载 $pl $ver：$file"
+            rm -f "$file"
+            for i in 1 2 3 4 5; do
+              curl -fSL -C - --retry 5 --retry-delay 10 -o "$file" "$SITE/download/$pl" && break || sleep 20
+            done
+            got=$(sha256sum "$file" | cut -d' ' -f1)
+            if [ "$got" != "$sha" ]; then echo "SHA-256 不一致（$got ≠ $sha），不发布"; exit 1; fi
+            gh release view "$tag" >/dev/null 2>&1 || gh release create "$tag" --title "专家工作台 $ver" --notes "${notes:-版本 $ver}"
+            gh release upload "$tag" "$file" --clobber
+            echo "已同步 $pl $ver"
+            rm -f "$file"
+          done
