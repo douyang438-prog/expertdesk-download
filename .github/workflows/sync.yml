@@ -1,4 +1,4 @@
-# 每 30 分钟把官网最新安装包同步到本仓库 Release（标签 v版本号）。
+# 每 30 分钟（或每次推送）把官网最新安装包同步到本仓库 Release（标签 v版本号），并自动清理历史旧版本 Release。
 # 只从官网下载，并核对官网公布的 SHA-256，不一致就不发布。
 name: sync
 on:
@@ -20,11 +20,21 @@ jobs:
       GH_REPO: ${{ github.repository }}
       SITE: https://192.144.177.213
     steps:
-      - name: 同步官网最新安装包
+      - name: 同步官网最新安装包并清理旧版本
         shell: bash
         run: |
           set -euo pipefail
-          info=$(curl -fsS --retry 5 --retry-delay 10 "$SITE/public/info")
+          # 若双端正在发版中（一端已上新、另一端还在打包），最多等 4 分钟让双端版本对齐
+          for wait_i in $(seq 1 16); do
+            info=$(curl -kfsS --retry 5 --retry-delay 5 "$SITE/public/info")
+            w_ver=$(jq -r ".latest.windows.version // empty" <<<"$info")
+            m_ver=$(jq -r ".latest.mac.version // empty" <<<"$info")
+            if [ -n "$w_ver" ] && [ "$w_ver" = "$m_ver" ]; then break; fi
+            echo "等待双端版本对齐（当前 windows=$w_ver, mac=$m_ver）…"
+            sleep 15
+          done
+
+          keep_tags=" "
           for pl in windows mac; do
             ver=$(jq -r ".latest.$pl.version // empty" <<<"$info")
             file=$(jq -r ".latest.$pl.file // empty" <<<"$info")
@@ -33,13 +43,14 @@ jobs:
             if [ -z "$ver" ] || [ -z "$file" ] || [ -z "$sha" ]; then echo "$pl：官网暂无版本"; continue; fi
             case "$file" in */*|*..*) echo "文件名异常：$file"; exit 1;; esac
             tag="v$ver"
+            keep_tags="$keep_tags$tag "
             if gh release view "$tag" --json assets -q '.assets[].name' 2>/dev/null | grep -Fxq "$file"; then
               echo "$pl $ver 已同步"; continue
             fi
             echo "下载 $pl $ver：$file"
             rm -f "$file"
             for i in 1 2 3 4 5; do
-              curl -fSL -C - --retry 5 --retry-delay 10 -o "$file" "$SITE/download/$pl" && break || sleep 20
+              curl -kfSL -C - --retry 5 --retry-delay 10 -o "$file" "$SITE/download/$pl" && break || sleep 20
             done
             got=$(sha256sum "$file" | cut -d' ' -f1)
             if [ "$got" != "$sha" ]; then echo "SHA-256 不一致（$got ≠ $sha），不发布"; exit 1; fi
@@ -47,4 +58,15 @@ jobs:
             gh release upload "$tag" "$file" --clobber
             echo "已同步 $pl $ver"
             rm -f "$file"
+          done
+
+          # 清理历史旧版本 Release 与标签，只保留官网当前最新版本
+          for old_tag in $(gh release list --limit 50 --json tagName -q '.[].tagName' 2>/dev/null || true); do
+            case "$keep_tags" in
+              *" $old_tag "*) echo "保留当前版本 Release: $old_tag" ;;
+              *)
+                echo "删除历史旧版本 Release: $old_tag"
+                gh release delete "$old_tag" --yes --cleanup-tag || true
+                ;;
+            esac
           done
